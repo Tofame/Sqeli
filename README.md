@@ -36,8 +36,33 @@ Sqeli was built / vibed in ~1 hour to be clean, fast, reliable, and completely o
 git clone https://github.com/your-username/Sqeli.git
 cd Sqeli
 pip install -r requirements.txt
-python main.py
 ```
+
+### Running the App
+
+- **Background (Recommended):** Double-click `run.bat` or run:
+  ```cmd
+  start pythonw main.py
+  ```
+  This runs Sqeli directly in the system tray without keeping a terminal window open.
+
+- **Standard console mode (for debugging):**
+  ```bash
+  python main.py
+  ```
+
+---
+
+## Building Executable (.exe)
+
+You can build a standalone Windows application using PyInstaller:
+
+1. Double-click `build.bat` (or run `python build.py`).
+2. The executable is created at:
+   ```
+   build/Sqeli/Sqeli.exe
+   ```
+3. Run `Sqeli.exe` directly or create a desktop shortcut. It runs quietly in the system tray without any console window.
 
 That's it. On first run the **Auto Setup wizard** opens automatically — click Install for Apache and MariaDB and Sqeli handles the rest (download, extract, configure, initialize).
 
@@ -69,7 +94,7 @@ Skip the wizard and point Sqeli at your existing binaries via ⚙ Settings:
 
 <img width="521" height="413" alt="image" src="https://github.com/user-attachments/assets/33bcc562-1f03-43eb-bf0e-f0c2a3c25a04" />
 <img width="520" height="401" alt="image" src="https://github.com/user-attachments/assets/79088cd0-7cdb-42eb-8e5c-dd031ae01da0" />
-!<img width="484" height="558" alt="image" src="https://github.com/user-attachments/assets/b033e85e-5345-40cb-96e0-cc6f91442cc5" />
+<img width="484" height="558" alt="image" src="https://github.com/user-attachments/assets/b033e85e-5345-40cb-96e0-cc6f91442cc5" />
 
 ---
 
