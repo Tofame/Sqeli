@@ -43,7 +43,7 @@ try:
     print(f"     PyInstaller {PyInstaller.__version__} ready.")
 except ImportError:
     print("     Installing PyInstaller...")
-    run([sys.executable, "-m", "pip", "install", "pyinstaller==6.22.3"])
+    run([sys.executable, "-m", "pip", "install", "pyinstaller>=6.22.3"])
 
 # ── 2. Convert icon if needed ─────────────────────────────────────────────────
 step(2, "Checking application icon...")
