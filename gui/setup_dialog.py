@@ -23,13 +23,24 @@ class ServiceInstallCard(QWidget):
     def __init__(self, service: str, display_name: str, subtitle: str, cfg: dict | None = None, parent=None):
         super().__init__(parent)
         self._service = service
+        self._display_name = display_name
         self._cfg = cfg or {}
         self._worker: InstallWorker | None = None
+        self._queued = False
+        self._installing = False
         self.installed_payload: str | None = None   # binary path (or "bin|data")
 
         self.setObjectName("ServiceCard")
         self._build(display_name, subtitle)
         self._check_installed()
+
+    @property
+    def is_installed(self) -> bool:
+        return self.installed_payload is not None
+
+    @property
+    def is_busy(self) -> bool:
+        return self._queued or self._installing
 
     def _check_installed(self):
         """Checks if binary already exists on disk and marks card ready."""
@@ -57,7 +68,7 @@ class ServiceInstallCard(QWidget):
         elif self._service == "phpmyadmin":
             php_dir = BIN_ROOT / "php"
             pma_dir = BIN_ROOT / "phpmyadmin"
-            if php_dir.exists() and pma_dir.exists():
+            if (php_dir / "php.exe").exists() and (pma_dir / "index.php").exists():
                 self._mark_installed(str(pma_dir).replace("\\", "/"))
 
     def _mark_installed(self, payload: str):
@@ -119,12 +130,41 @@ class ServiceInstallCard(QWidget):
         # Button
         self._btn = QPushButton(f"⬇  Install {name}")
         self._btn.setObjectName("BtnStart")
-        self._btn.clicked.connect(self._start_install)
+        self._btn.clicked.connect(self._request_install)
         outer.addWidget(self._btn)
 
     # ── Install ───────────────────────────────────────────────────────────────
 
-    def _start_install(self):
+    def _find_dialog(self) -> SetupDialog | None:
+        parent = self.parent()
+        while parent and not isinstance(parent, SetupDialog):
+            parent = parent.parent()
+        return parent
+
+    def _request_install(self):
+        dlg = self._find_dialog()
+        if dlg is not None:
+            dlg.enqueue_card(self)
+        else:
+            self.start_install()
+
+    def mark_queued(self):
+        self._queued = True
+        self._btn.setEnabled(False)
+        self._btn.setText("⏳  Queued…")
+        self._state_lbl.setText("Queued")
+        self._state_lbl.setStyleSheet("font-size: 11px; color: #f59e0b;")
+        self._status_lbl.show()
+        self._status_lbl.setStyleSheet("font-size: 11px; color: #6b7280;")
+        self._status_lbl.setText("Waiting for current installation to finish…")
+
+    def cancel_install(self):
+        self._queued = False
+        if self._worker is not None and self._worker.isRunning():
+            self._worker.cancel()
+            self._worker.wait(3000)
+
+    def start_install(self):
         # Disconnect old worker signals if retrying
         if self._worker is not None:
             try:
@@ -135,14 +175,18 @@ class ServiceInstallCard(QWidget):
             except RuntimeError:
                 pass
 
+        self._queued = False
+        self._installing = True
         self._btn.setEnabled(False)
         self._btn.setText("Installing…")
         self._bar.show()
         self._bar.setValue(0)
         self._status_lbl.show()
+        self._status_lbl.setStyleSheet("font-size: 11px; color: #6b7280;")
         self._state_lbl.setText("Downloading…")
+        self._state_lbl.setStyleSheet("font-size: 11px; color: #00d4aa;")
 
-        self._worker = InstallWorker(self._service)
+        self._worker = InstallWorker(self._service, parent=self)
         self._worker.progress.connect(self._on_progress)
         self._worker.status.connect(self._on_status)
         self._worker.done.connect(self._on_done)
@@ -159,6 +203,8 @@ class ServiceInstallCard(QWidget):
 
     @pyqtSlot(str)
     def _on_done(self, payload: str):
+        self._installing = False
+        self._queued = False
         self.installed_payload = payload
         self._bar.setValue(100)
         self._btn.setText("✓  Installed")
@@ -166,23 +212,26 @@ class ServiceInstallCard(QWidget):
         self._btn.setEnabled(False)
         self._state_lbl.setText("✓ Ready")
         self._state_lbl.setStyleSheet("font-size: 11px; color: #22c55e;")
+        self._status_lbl.setStyleSheet("font-size: 11px; color: #6b7280;")
         self._status_lbl.setText("Installation complete.")
-        # Notify parent dialog
-        parent = self.parent()
-        while parent and not isinstance(parent, SetupDialog):
-            parent = parent.parent()
-        if parent:
-            parent.on_card_done()
+        dlg = self._find_dialog()
+        if dlg:
+            dlg.on_card_finished(self)
 
     @pyqtSlot(str)
     def _on_error(self, msg: str):
+        self._installing = False
+        self._queued = False
         self._bar.hide()
         self._btn.setText("⚠  Retry")
         self._btn.setEnabled(True)
         self._state_lbl.setText("Failed")
         self._state_lbl.setStyleSheet("font-size: 11px; color: #ef4444;")
-        self._status_lbl.setText(f"Error: {msg[:120]}")
+        self._status_lbl.setText(f"Error: {msg[:140]}")
         self._status_lbl.setStyleSheet("font-size: 11px; color: #ef4444;")
+        dlg = self._find_dialog()
+        if dlg:
+            dlg.on_card_finished(self)
 
 
 # ── Setup Dialog ──────────────────────────────────────────────────────────────
@@ -196,8 +245,10 @@ class SetupDialog(QDialog):
     def __init__(self, cfg: dict, parent=None):
         super().__init__(parent)
         self._cfg = cfg
+        self._queue: list[ServiceInstallCard] = []
+        self._active_card: ServiceInstallCard | None = None
         self.setWindowTitle("Sqeli — Auto Setup")
-        self.setMinimumWidth(480)
+        self.setMinimumWidth(500)
         self.setWindowFlags(
             Qt.WindowType.Dialog | Qt.WindowType.WindowCloseButtonHint
         )
@@ -267,15 +318,19 @@ class SetupDialog(QDialog):
         )
         root.addWidget(self._pma_card)
 
+        self._cards = [self._apache_card, self._mysql_card, self._pma_card]
+
         sep2 = QFrame()
         sep2.setFrameShape(QFrame.Shape.HLine)
         root.addWidget(sep2)
 
         # Bottom row
         bottom = QHBoxLayout()
-        note = QLabel("⚡  Packages can be installed in any order.")
-        note.setStyleSheet("font-size: 11px; color: #4a4f6a;")
-        bottom.addWidget(note)
+        self._install_all_btn = QPushButton("⬇  Install All")
+        self._install_all_btn.setObjectName("BtnStart")
+        self._install_all_btn.clicked.connect(self._install_all)
+        bottom.addWidget(self._install_all_btn)
+
         bottom.addItem(QSpacerItem(0, 0, QSizePolicy.Policy.Expanding))
 
         self._close_btn = QPushButton("Close")
@@ -289,25 +344,88 @@ class SetupDialog(QDialog):
         bottom.addWidget(self._apply_btn)
 
         root.addLayout(bottom)
-        self.on_card_done()
+        self._refresh_buttons()
 
-    # ── Callbacks from cards ──────────────────────────────────────────────────
+    # ── Queue management ──────────────────────────────────────────────────────
 
-    def on_card_done(self):
-        """Called by each card when its install finishes."""
-        all_done = (
-            self._apache_card.installed_payload is not None
-            and self._mysql_card.installed_payload is not None
+    def _install_all(self):
+        for card in self._cards:
+            if not card.is_installed and not card.is_busy:
+                self.enqueue_card(card)
+
+    def enqueue_card(self, card: ServiceInstallCard):
+        if card.is_installed or card.is_busy:
+            return
+        if self._active_card is None:
+            self._active_card = card
+            card.start_install()
+        else:
+            if card not in self._queue:
+                self._queue.append(card)
+                card.mark_queued()
+        self._refresh_buttons()
+
+    def on_card_finished(self, card: ServiceInstallCard):
+        """Called by a card when its install succeeds or fails."""
+        if self._active_card is card:
+            self._active_card = None
+
+        # Start next queued install, if any
+        while self._queue:
+            next_card = self._queue.pop(0)
+            if not next_card.is_installed:
+                self._active_card = next_card
+                next_card.start_install()
+                break
+
+        self._refresh_buttons()
+
+    def _refresh_buttons(self):
+        busy = self._active_card is not None or bool(self._queue)
+        remaining = [c for c in self._cards if not c.is_installed and not c.is_busy]
+
+        if not remaining and not busy:
+            self._install_all_btn.setText("✓  All Installed")
+            self._install_all_btn.setEnabled(False)
+        elif busy and not remaining:
+            self._install_all_btn.setText("Installing…")
+            self._install_all_btn.setEnabled(False)
+        else:
+            self._install_all_btn.setText("⬇  Install All")
+            self._install_all_btn.setEnabled(True)
+
+        core_ready = (
+            self._apache_card.is_installed
+            and self._mysql_card.is_installed
         )
-        if all_done:
+        any_ready = any(c.is_installed for c in self._cards)
+
+        if busy:
+            self._apply_btn.setEnabled(False)
+            self._apply_btn.setText("Installing…")
+        elif core_ready:
             self._apply_btn.setEnabled(True)
             self._apply_btn.setText("✓  Apply & Close  (all ready)")
-        elif (
-            self._apache_card.installed_payload is not None
-            or self._mysql_card.installed_payload is not None
-            or self._pma_card.installed_payload is not None
-        ):
+        elif any_ready:
             self._apply_btn.setEnabled(True)
+            self._apply_btn.setText("✓  Apply & Close")
+        else:
+            self._apply_btn.setEnabled(False)
+            self._apply_btn.setText("✓  Apply & Close")
+
+    def _cancel_all(self):
+        self._queue.clear()
+        if self._active_card is not None:
+            self._active_card.cancel_install()
+            self._active_card = None
+
+    def reject(self):
+        self._cancel_all()
+        super().reject()
+
+    def closeEvent(self, event):
+        self._cancel_all()
+        super().closeEvent(event)
 
     def _apply(self):
         """Write discovered paths into cfg."""

@@ -10,9 +10,12 @@ from __future__ import annotations
 import os
 import re
 import json
+import time
 import shutil
 import zipfile
 import tempfile
+import threading
+import http.client
 import urllib.request
 import urllib.error
 from pathlib import Path
@@ -30,14 +33,57 @@ HTDOCS_ROOT = get_app_root() / "htdocs"
 
 APACHE_LOUNGE_URL = "https://www.apachelounge.com/download/"
 MARIADB_API_URL = "https://downloads.mariadb.org/rest-api/mariadb/"
+PHP_RELEASES_JSON_URL = "https://windows.php.net/downloads/releases/releases.json"
+PHP_RELEASES_BASE_URL = "https://windows.php.net/downloads/releases/"
+PHP_ARCHIVES_URL = "https://windows.php.net/downloads/releases/archives/"
+PMA_VERSION_JSON_URL = "https://www.phpmyadmin.net/home_page/version.json"
+PMA_FALLBACK_URL = "https://files.phpmyadmin.net/phpMyAdmin/5.2.2/phpMyAdmin-5.2.2-all-languages.zip"
 
-_UA = "Mozilla/5.0 (compatible; Sqeli/1.0)"
+_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "*/*",
+    "Connection": "close",
+}
+
+_TRANSIENT_ERRORS = (
+    urllib.error.URLError,
+    http.client.HTTPException,
+    TimeoutError,
+    ConnectionError,
+    OSError,
+)
+
+_HTTPD_CONF_LOCK = threading.Lock()
 
 
-def _get(url: str, timeout: int = 15) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": _UA})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+class _CancelledError(Exception):
+    """Raised internally when a download/install is cancelled by the user."""
+
+
+def _is_retryable_http_error(exc: Exception) -> bool:
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in (408, 429) or exc.code >= 500
+    return isinstance(exc, _TRANSIENT_ERRORS)
+
+
+def _get(url: str, timeout: int = 20, retries: int = 4) -> bytes:
+    last_exc: Exception | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            req = urllib.request.Request(url, headers=dict(_HEADERS))
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read()
+        except Exception as exc:
+            last_exc = exc
+            if attempt >= retries or not _is_retryable_http_error(exc):
+                raise
+            time.sleep(min(1.5 * attempt, 5.0))
+    assert last_exc is not None
+    raise last_exc
 
 
 class _ApacheLinkParser(HTMLParser):
@@ -131,12 +177,60 @@ def find_mariadb_url() -> tuple[str, str]:
     )
 
 
+def _pick_php_url_from_releases_json(data: dict) -> str | None:
+	"""Pick the best PHP 8.x (<= 8.4) Thread-Safe Win64 ZIP URL from releases.json."""
+	branches: list[tuple[int, int, dict]] = []
+	for branch_key, info in data.items():
+		if not isinstance(info, dict):
+			continue
+		m = re.match(r"^(\d+)\.(\d+)$", str(branch_key))
+		if not m:
+			continue
+		major, minor = int(m.group(1)), int(m.group(2))
+		if major == 8:
+			branches.append((major, minor, info))
+
+	# Prefer PHP <= 8.4 for broad phpMyAdmin compatibility, highest minor first
+	preferred = sorted([b for b in branches if b[1] <= 4], reverse=True)
+	fallback = sorted([b for b in branches if b[1] > 4], reverse=True)
+
+	for _, _, info in preferred + fallback:
+		ts_variants: list[tuple[int, str]] = []
+		for key, variant in info.items():
+			vm = re.match(r"^ts-vs(\d+)-x64$", str(key), re.I)
+			if not vm or not isinstance(variant, dict):
+				continue
+			zip_entry = variant.get("zip")
+			zip_path = zip_entry.get("path") if isinstance(zip_entry, dict) else zip_entry
+			if isinstance(zip_path, str) and zip_path.lower().endswith(".zip"):
+				ts_variants.append((int(vm.group(1)), zip_path))
+		if ts_variants:
+			ts_variants.sort(reverse=True)
+			chosen = ts_variants[0][1]
+			if chosen.startswith("http"):
+				return chosen
+			if chosen.startswith("/"):
+				return f"https://windows.php.net{chosen}"
+			return f"{PHP_RELEASES_BASE_URL}{chosen.lstrip('/')}"
+	return None
+
+
 def find_php_url() -> str:
 	"""Find the latest PHP 8.4.x / 8.x Win64 Thread Safe ZIP for Apache."""
-	archives_url = "https://windows.php.net/downloads/releases/archives/"
-	html = _get(archives_url).decode("utf-8", errors="replace")
+	# Fast path: official lightweight JSON manifest
+	try:
+		raw = _get(PHP_RELEASES_JSON_URL, timeout=15).decode("utf-8", errors="replace")
+		data = json.loads(raw)
+		url = _pick_php_url_from_releases_json(data)
+		if url:
+			return url
+	except Exception:
+		pass
+
+	# Fallback: scrape archives directory listing
+	html = _get(PHP_ARCHIVES_URL, timeout=25).decode("utf-8", errors="replace")
 	matches = re.findall(
-		r'href=[\"\'](php-(\d+)\.(\d+)\.(\d+)-Win32-(?:vs16|vs17)-x64\.zip)[\"\']',
+		r'href=[\"\'](?:[^\"\']*/)?(php-(\d+)\.(\d+)\.(\d+)-Win32-(?:vs16|vs17|vs18)-x64\.zip)[\"\']',
 		html,
 		re.I,
 	)
@@ -152,54 +246,66 @@ def find_php_url() -> str:
 		filtered = [(int(m[1]), int(m[2]), int(m[3]), m[0]) for m in matches if int(m[1]) == 8]
 	sorted_pkgs = sorted(filtered)
 	latest_zip = sorted_pkgs[-1][3]
-	return f"{archives_url}{latest_zip}"
+	return f"{PHP_ARCHIVES_URL}{latest_zip}"
 
 
 def find_phpmyadmin_url() -> str:
-	"""Return the download URL for phpMyAdmin."""
-	return "https://files.phpmyadmin.net/phpMyAdmin/5.2.2/phpMyAdmin-5.2.2-all-languages.zip"
+	"""Return the download URL for the latest stable phpMyAdmin."""
+	try:
+		raw = _get(PMA_VERSION_JSON_URL, timeout=12, retries=2).decode("utf-8", errors="replace")
+		data = json.loads(raw)
+		version = str(data.get("version", "")).strip()
+		if re.match(r"^\d+\.\d+\.\d+$", version):
+			return (
+				f"https://files.phpmyadmin.net/phpMyAdmin/{version}"
+				f"/phpMyAdmin-{version}-all-languages.zip"
+			)
+	except Exception:
+		pass
+	return PMA_FALLBACK_URL
 
 
 def patch_apache_for_php(apache_root: Path, php_root: Path, pma_root: Path | None = None):
 	"""Configures Apache httpd.conf to load PHP and alias /phpmyadmin."""
-	conf = apache_root / "conf" / "httpd.conf"
-	if not conf.exists():
-		return
-	text = conf.read_text(encoding="utf-8", errors="replace")
-	php_fwd = str(php_root).replace("\\", "/")
+	with _HTTPD_CONF_LOCK:
+		conf = apache_root / "conf" / "httpd.conf"
+		if not conf.exists():
+			return
+		text = conf.read_text(encoding="utf-8", errors="replace")
+		php_fwd = str(php_root).replace("\\", "/")
 
-	# Find php8apache2_4.dll
-	dll_candidates = list(php_root.glob("php8apache2_4.dll"))
-	if not dll_candidates:
-		dll_candidates = list(php_root.glob("php*apache*.dll"))
-	php_dll = str(dll_candidates[0]).replace("\\", "/") if dll_candidates else f"{php_fwd}/php8apache2_4.dll"
+		# Find php8apache2_4.dll
+		dll_candidates = list(php_root.glob("php8apache2_4.dll"))
+		if not dll_candidates:
+			dll_candidates = list(php_root.glob("php*apache*.dll"))
+		php_dll = str(dll_candidates[0]).replace("\\", "/") if dll_candidates else f"{php_fwd}/php8apache2_4.dll"
 
-	# Enable DirectoryIndex index.php
-	if re.search(r'DirectoryIndex\s+index\.html', text):
+		# Enable DirectoryIndex index.php
+		if re.search(r'DirectoryIndex\s+index\.html', text) and 'index.php' not in text:
+			text = re.sub(
+				r'DirectoryIndex\s+index\.html',
+				'DirectoryIndex index.php index.html',
+				text,
+				count=1,
+			)
+
+		# Remove any existing Sqeli PHP & phpMyAdmin blocks
 		text = re.sub(
-			r'DirectoryIndex\s+index\.html',
-			'DirectoryIndex index.php index.html',
+			r'# ─── Sqeli PHP & phpMyAdmin ───.*?# ─── End Sqeli PHP ───\n?',
+			'',
 			text,
-			count=1,
+			flags=re.DOTALL,
 		)
 
-	# Remove any existing Sqeli PHP & phpMyAdmin blocks
-	text = re.sub(
-		r'# ─── Sqeli PHP & phpMyAdmin ───.*?# ─── End Sqeli PHP ───\n?',
-		'',
-		text,
-		flags=re.DOTALL,
-	)
-
-	extra_block = f"""
+		extra_block = f"""
 # ─── Sqeli PHP & phpMyAdmin ───
 LoadModule php_module "{php_dll}"
 PHPIniDir "{php_fwd}"
 AddType application/x-httpd-php .php
 """
-	if pma_root and pma_root.exists():
-		pma_fwd = str(pma_root).replace("\\", "/")
-		extra_block += f"""
+		if pma_root and pma_root.exists():
+			pma_fwd = str(pma_root).replace("\\", "/")
+			extra_block += f"""
 Alias /phpmyadmin "{pma_fwd}"
 <Directory "{pma_fwd}">
     Options Indexes FollowSymLinks
@@ -207,10 +313,10 @@ Alias /phpmyadmin "{pma_fwd}"
     Require all granted
 </Directory>
 """
-	extra_block += "# ─── End Sqeli PHP ───\n"
+		extra_block += "# ─── End Sqeli PHP ───\n"
 
-	text = text.strip() + "\n" + extra_block
-	conf.write_text(text, encoding="utf-8")
+		text = text.strip() + "\n" + extra_block
+		conf.write_text(text, encoding="utf-8")
 
 
 def patch_apache_document_root(apache_root: Path, htdocs_path: Path):
@@ -383,6 +489,15 @@ class InstallWorker(QThread):
 		"""service must be 'apache', 'mysql', or 'phpmyadmin'."""
 		super().__init__(parent)
 		self._service = service
+		self._cancelled = False
+
+	def cancel(self):
+		"""Signal the worker to abort as soon as possible."""
+		self._cancelled = True
+
+	def _check_cancelled(self):
+		if self._cancelled:
+			raise _CancelledError("Installation cancelled.")
 
 	# ── Thread entry ──────────────────────────────────────────────────────────
 
@@ -394,6 +509,8 @@ class InstallWorker(QThread):
 				self._install_mysql()
 			elif self._service == "phpmyadmin":
 				self._install_phpmyadmin()
+		except _CancelledError:
+			self.error.emit("Installation cancelled.")
 		except Exception as exc:
 			self.error.emit(str(exc))
 
@@ -429,8 +546,8 @@ class InstallWorker(QThread):
 		# If PHP is already installed, wire it into Apache
 		php_dir = BIN_ROOT / "php"
 		pma_dir = BIN_ROOT / "phpmyadmin"
-		if php_dir.exists():
-			patch_apache_for_php(apache_root, php_dir, pma_dir if pma_dir.exists() else None)
+		if (php_dir / "php.exe").exists():
+			patch_apache_for_php(apache_root, php_dir, pma_dir if (pma_dir / "index.php").exists() else None)
 
 		self.status.emit("Done!")
 		self.progress.emit(100)
@@ -526,17 +643,24 @@ class InstallWorker(QThread):
 			except Exception:
 				pass
 
-		# Step 1: Download & extract PHP
+		# Step 1: Download & extract PHP (0% -> 50%)
 		self.status.emit("Finding PHP package (Thread-Safe x64)…")
 		php_url = find_php_url()
 		php_zip_name = php_url.split("/")[-1].split("?")[0]
 		self.status.emit(f"Downloading {php_zip_name}…")
-		php_zip = self._download(php_url, php_zip_name)
+		php_zip = self._download(php_url, php_zip_name, progress_start=0, progress_end=42)
 
 		self.status.emit("Extracting PHP…")
-		php_dir.mkdir(parents=True, exist_ok=True)
-		self._extract(php_zip, php_dir)
+		tmp_php_dest = BIN_ROOT / "_php_tmp"
+		if tmp_php_dest.exists():
+			shutil.rmtree(tmp_php_dest, ignore_errors=True)
+		tmp_php_dest.mkdir(parents=True, exist_ok=True)
+		self._extract(php_zip, tmp_php_dest, done_pct=48)
 		php_zip.unlink(missing_ok=True)
+
+		if php_dir.exists():
+			shutil.rmtree(php_dir, ignore_errors=True)
+		shutil.move(str(tmp_php_dest), str(php_dir))
 
 		# Configure php.ini
 		self.status.emit("Configuring php.ini…")
@@ -567,20 +691,21 @@ class InstallWorker(QThread):
 					flags=re.MULTILINE,
 				)
 			php_ini.write_text(ini_text, encoding="utf-8")
+		self.progress.emit(50)
 
-		# Step 2: Download & extract phpMyAdmin
+		# Step 2: Download & extract phpMyAdmin (50% -> 98%)
 		self.status.emit("Finding phpMyAdmin package…")
 		pma_url = find_phpmyadmin_url()
 		pma_zip_name = pma_url.split("/")[-1].split("?")[0]
 		self.status.emit(f"Downloading {pma_zip_name}…")
-		pma_zip = self._download(pma_url, pma_zip_name)
+		pma_zip = self._download(pma_url, pma_zip_name, progress_start=50, progress_end=90)
 
 		self.status.emit("Extracting phpMyAdmin…")
 		tmp_pma_dest = BIN_ROOT / "_pma_tmp"
 		if tmp_pma_dest.exists():
 			shutil.rmtree(tmp_pma_dest, ignore_errors=True)
 		tmp_pma_dest.mkdir(parents=True, exist_ok=True)
-		self._extract(pma_zip, tmp_pma_dest)
+		self._extract(pma_zip, tmp_pma_dest, done_pct=96)
 		pma_zip.unlink(missing_ok=True)
 
 		# phpMyAdmin ZIPs contain a root folder e.g. phpMyAdmin-5.2.2-all-languages
@@ -699,28 +824,97 @@ class InstallWorker(QThread):
 
 	# ── Download helper ───────────────────────────────────────────────────────
 
-	def _download(self, url: str, filename: str) -> Path:
+	def _download(
+		self,
+		url: str,
+		filename: str,
+		progress_start: int = 0,
+		progress_end: int = 92,
+		retries: int = 5,
+	) -> Path:
 		clean_name = filename.split("?")[0]   # strip any query string
-		tmp = Path(tempfile.gettempdir()) / f"sqeli_{clean_name}"
-		req = urllib.request.Request(url, headers={"User-Agent": _UA})
-		with urllib.request.urlopen(req, timeout=120) as resp:
-			total = int(resp.headers.get("Content-Length", 0))
-			downloaded = 0
-			chunk = 65536
-			with open(tmp, "wb") as f:
-				while True:
-					data = resp.read(chunk)
-					if not data:
-						break
-					f.write(data)
-					downloaded += len(data)
-					if total:
-						pct = min(int(downloaded / total * 90), 90)
-						self.progress.emit(pct)
-		self.progress.emit(92)
-		return tmp
+		tmp = Path(tempfile.gettempdir()) / f"sqeli_{clean_name}.part"
+		tmp.unlink(missing_ok=True)
 
-	def _extract(self, zip_path: Path, dest: Path):
+		expected_total = 0
+		downloaded = 0
+		last_exc: Exception | None = None
+
+		for attempt in range(1, retries + 1):
+			self._check_cancelled()
+			try:
+				headers = dict(_HEADERS)
+				if downloaded > 0:
+					headers["Range"] = f"bytes={downloaded}-"
+
+				req = urllib.request.Request(url, headers=headers)
+				with urllib.request.urlopen(req, timeout=60) as resp:
+					status_code = getattr(resp, "status", 200)
+					content_len = int(resp.headers.get("Content-Length") or 0)
+
+					if status_code == 206 and downloaded > 0:
+						mode = "ab"
+						if not expected_total and content_len:
+							expected_total = downloaded + content_len
+					else:
+						mode = "wb"
+						downloaded = 0
+						expected_total = content_len
+
+					chunk = 65536
+					with open(tmp, mode) as f:
+						while True:
+							self._check_cancelled()
+							data = resp.read(chunk)
+							if not data:
+								break
+							f.write(data)
+							downloaded += len(data)
+							if expected_total:
+								frac = min(downloaded / expected_total, 1.0)
+								pct = progress_start + int(frac * (progress_end - progress_start))
+								self.progress.emit(min(pct, progress_end))
+
+				if expected_total and downloaded < expected_total:
+					raise http.client.IncompleteRead(b"", expected_total - downloaded)
+
+				if not zipfile.is_zipfile(tmp):
+					tmp.unlink(missing_ok=True)
+					downloaded = 0
+					expected_total = 0
+					raise OSError("Downloaded archive is incomplete or corrupted.")
+
+				self.progress.emit(progress_end)
+				return tmp
+
+			except _CancelledError:
+				tmp.unlink(missing_ok=True)
+				raise
+			except urllib.error.HTTPError as exc:
+				last_exc = exc
+				if exc.code == 416:
+					# Range not satisfiable — restart cleanly
+					tmp.unlink(missing_ok=True)
+					downloaded = 0
+					expected_total = 0
+				elif not _is_retryable_http_error(exc) or attempt >= retries:
+					tmp.unlink(missing_ok=True)
+					raise
+			except Exception as exc:
+				last_exc = exc
+				if not _is_retryable_http_error(exc) or attempt >= retries:
+					tmp.unlink(missing_ok=True)
+					raise
+
+			self.status.emit(f"Connection interrupted, retrying {clean_name} ({attempt + 1}/{retries})…")
+			time.sleep(min(1.5 * attempt, 5.0))
+
+		tmp.unlink(missing_ok=True)
+		assert last_exc is not None
+		raise last_exc
+
+	def _extract(self, zip_path: Path, dest: Path, done_pct: int = 98):
+		self._check_cancelled()
 		with zipfile.ZipFile(zip_path, "r") as zf:
 			zf.extractall(dest)
-		self.progress.emit(98)
+		self.progress.emit(done_pct)
