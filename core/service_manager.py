@@ -162,9 +162,14 @@ class Service(QObject):
             from core.config import get_app_root
             htdocs_dir = get_app_root() / "htdocs"
 
-        from core.downloader import patch_apache_document_root, patch_apache_ssl
+        from core.downloader import patch_apache_document_root, patch_apache_ssl, patch_php_ini_limits
         patch_apache_document_root(apache_root, htdocs_dir)
         patch_apache_ssl(apache_root, htdocs_dir)
+
+        from core.config import get_app_root
+        php_ini = get_app_root() / "bin" / "php" / "php.ini"
+        if php_ini.exists():
+            patch_php_ini_limits(php_ini, only_if_default=True)
 
         # Sync Listen port
         conf = apache_root / "conf" / "httpd.conf"
@@ -181,7 +186,7 @@ class Service(QObject):
         if self.name == "MySQL":
             datadir = self.cfg.get("datadir", "")
             port = self.cfg.get("port", 3306)
-            cmd = [bin_path, f"--port={port}"]
+            cmd = [bin_path, f"--port={port}", "--max-allowed-packet=256M"]
             if datadir:
                 cmd.append(f"--datadir={datadir}")
             return cmd

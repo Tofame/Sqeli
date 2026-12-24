@@ -265,6 +265,70 @@ def find_phpmyadmin_url() -> str:
 	return PMA_FALLBACK_URL
 
 
+def patch_php_ini_limits(php_ini: Path, only_if_default: bool = False):
+	"""Increases PHP upload, POST, memory, and execution limits for large SQL imports."""
+	if not php_ini.exists():
+		return
+	text = php_ini.read_text(encoding="utf-8", errors="replace")
+
+	if only_if_default:
+		m = re.search(r'^\s*upload_max_filesize\s*=\s*(\d+)\s*([KMG]?)\b', text, re.MULTILINE | re.I)
+		if m:
+			val = int(m.group(1))
+			unit = m.group(2).upper()
+			size_mb = val * 1024 if unit == "G" else (val if unit == "M" else val / 1024)
+			if size_mb >= 64:
+				return
+
+	settings = {
+		"upload_max_filesize": "512M",
+		"post_max_size": "512M",
+		"memory_limit": "512M",
+		"max_execution_time": "300",
+		"max_input_time": "300",
+		"max_input_vars": "10000",
+	}
+	for key, val in settings.items():
+		pattern = rf'^\s*;?\s*{re.escape(key)}\s*=.*$'
+		if re.search(pattern, text, flags=re.MULTILINE):
+			text = re.sub(pattern, f"{key} = {val}", text, count=1, flags=re.MULTILINE)
+		else:
+			text = text.rstrip() + f"\n{key} = {val}\n"
+
+	php_ini.write_text(text, encoding="utf-8")
+
+
+def patch_mysql_ini_limits(mysql_root: Path, datadir: Path):
+	"""Ensures MariaDB my.ini has a generous max_allowed_packet for large SQL imports."""
+	my_ini = datadir / "my.ini"
+	if not my_ini.exists():
+		alt = mysql_root / "my.ini"
+		if alt.exists():
+			my_ini = alt
+		else:
+			return
+	text = my_ini.read_text(encoding="utf-8", errors="replace")
+	if re.search(r'^\s*max_allowed_packet\s*=', text, re.MULTILINE | re.I):
+		text = re.sub(
+			r'^\s*max_allowed_packet\s*=.*$',
+			'max_allowed_packet=256M',
+			text,
+			count=1,
+			flags=re.MULTILINE | re.I,
+		)
+	elif re.search(r'^\s*\[mysqld\]\s*$', text, re.MULTILINE | re.I):
+		text = re.sub(
+			r'(^\s*\[mysqld\]\s*$)',
+			r'\1\nmax_allowed_packet=256M',
+			text,
+			count=1,
+			flags=re.MULTILINE | re.I,
+		)
+	else:
+		text = text.rstrip() + "\n\n[mysqld]\nmax_allowed_packet=256M\n"
+	my_ini.write_text(text, encoding="utf-8")
+
+
 def patch_apache_for_php(apache_root: Path, php_root: Path, pma_root: Path | None = None):
 	"""Configures Apache httpd.conf to load PHP and alias /phpmyadmin."""
 	with _HTTPD_CONF_LOCK:
@@ -691,6 +755,7 @@ class InstallWorker(QThread):
 					flags=re.MULTILINE,
 				)
 			php_ini.write_text(ini_text, encoding="utf-8")
+			patch_php_ini_limits(php_ini)
 		self.progress.emit(50)
 
 		# Step 2: Download & extract phpMyAdmin (50% -> 98%)
@@ -747,6 +812,8 @@ class InstallWorker(QThread):
 					"$cfg['Servers'][$i]['AllowNoPassword'] = true;",
 					pma_text,
 				)
+			if "ExecTimeLimit" not in pma_text:
+				pma_text += "$cfg['ExecTimeLimit'] = 0;\n"
 			pma_conf.write_text(pma_text, encoding="utf-8")
 
 		# Step 3: Wire into Apache if Apache is present
@@ -789,6 +856,8 @@ class InstallWorker(QThread):
 		if not data_dir.exists() or not any(data_dir.iterdir()):
 			self.status.emit("Initializing database (first-time setup)…")
 			self._init_mysql(mysqld_path, data_dir)
+
+		patch_mysql_ini_limits(mysql_root, data_dir)
 
 		self.status.emit("Done!")
 		self.progress.emit(100)
