@@ -13,7 +13,7 @@ RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 def _get_exe_path() -> str:
     """Return the command to register: pythonw + this script, or the frozen exe."""
     if getattr(sys, "frozen", False):
-        return sys.executable
+        return f'"{sys.executable}"'
     # Running as plain Python — use pythonw so no console window appears
     pythonw = sys.executable.replace("python.exe", "pythonw.exe")
     main_script = os.path.abspath(sys.argv[0] if sys.argv else "main.py")
