@@ -580,7 +580,19 @@ class InstallWorker(QThread):
 
 	# ── Apache ────────────────────────────────────────────────────────────────
 
+	def _stop_process(self, image_name: str):
+		try:
+			import subprocess
+			subprocess.run(
+				["taskkill", "/F", "/IM", image_name],
+				capture_output=True,
+				creationflags=subprocess.CREATE_NO_WINDOW,
+			)
+		except Exception:
+			pass
+
 	def _install_apache(self):
+		self._stop_process("httpd.exe")
 		self.status.emit("Finding latest Apache version…")
 		url = find_apache_url()
 		zip_name = url.split("/")[-1].split("?")[0]
@@ -830,6 +842,7 @@ class InstallWorker(QThread):
 	# ── MySQL / MariaDB ───────────────────────────────────────────────────────
 
 	def _install_mysql(self):
+		self._stop_process("mysqld.exe")
 		self.status.emit("Finding latest MariaDB version…")
 		url, version = find_mariadb_url()
 		zip_name = url.split("/")[-1].split("?")[0]
@@ -838,22 +851,44 @@ class InstallWorker(QThread):
 		dest_dir = BIN_ROOT / "mysql"
 		dest_dir.mkdir(parents=True, exist_ok=True)
 
+		# Preserve existing data/ directory when updating to a newer MariaDB folder
+		existing_data: Path | None = None
+		for old_mysqld in sorted(dest_dir.glob("*/bin/mysqld.exe")):
+			candidate_data = old_mysqld.parent.parent / "data"
+			if candidate_data.exists() and any(candidate_data.iterdir()):
+				existing_data = candidate_data
+				break
+
 		zip_path = self._download(url, zip_name)
 
 		self.status.emit("Extracting…")
-		self._extract(zip_path, dest_dir)
+		tmp_mysql_dest = BIN_ROOT / "_mysql_tmp"
+		if tmp_mysql_dest.exists():
+			shutil.rmtree(tmp_mysql_dest, ignore_errors=True)
+		tmp_mysql_dest.mkdir(parents=True, exist_ok=True)
+		self._extract(zip_path, tmp_mysql_dest)
 		zip_path.unlink(missing_ok=True)
 
-		candidates = list(dest_dir.glob("*/bin/mysqld.exe"))
-		if not candidates:
+		extracted_candidates = list(tmp_mysql_dest.glob("*/bin/mysqld.exe"))
+		if not extracted_candidates:
+			shutil.rmtree(tmp_mysql_dest, ignore_errors=True)
 			raise RuntimeError(
-				f"Could not find mysqld.exe after extraction in {dest_dir}"
+				f"Could not find mysqld.exe after extraction in {tmp_mysql_dest}"
 			)
-		mysqld_path = candidates[0]
-		mysql_root = mysqld_path.parent.parent
+		new_folder_name = extracted_candidates[0].parent.parent.name
+		mysql_root = dest_dir / new_folder_name
+		if mysql_root.exists():
+			shutil.rmtree(mysql_root, ignore_errors=True)
+		shutil.move(str(extracted_candidates[0].parent.parent), str(mysql_root))
+		shutil.rmtree(tmp_mysql_dest, ignore_errors=True)
 
+		mysqld_path = mysql_root / "bin" / "mysqld.exe"
 		data_dir = mysql_root / "data"
-		if not data_dir.exists() or not any(data_dir.iterdir()):
+
+		if existing_data is not None and existing_data.resolve() != data_dir.resolve():
+			# Keep user's existing databases intact
+			data_dir = existing_data
+		elif not data_dir.exists() or not any(data_dir.iterdir()):
 			self.status.emit("Initializing database (first-time setup)…")
 			self._init_mysql(mysqld_path, data_dir)
 

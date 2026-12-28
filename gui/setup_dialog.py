@@ -73,8 +73,8 @@ class ServiceInstallCard(QWidget):
 
     def _mark_installed(self, payload: str):
         self.installed_payload = payload
-        self._btn.setText("✓  Installed")
-        self._btn.setEnabled(False)
+        self._btn.setText(f"↻  Update {self._display_name}")
+        self._btn.setEnabled(True)
         self._state_lbl.setText("✓ Ready")
         self._state_lbl.setStyleSheet("font-size: 11px; color: #22c55e;")
 
@@ -207,13 +207,13 @@ class ServiceInstallCard(QWidget):
         self._queued = False
         self.installed_payload = payload
         self._bar.setValue(100)
-        self._btn.setText("✓  Installed")
+        self._btn.setText(f"↻  Update {self._display_name}")
         self._btn.setObjectName("BtnStart")
-        self._btn.setEnabled(False)
+        self._btn.setEnabled(True)
         self._state_lbl.setText("✓ Ready")
         self._state_lbl.setStyleSheet("font-size: 11px; color: #22c55e;")
         self._status_lbl.setStyleSheet("font-size: 11px; color: #6b7280;")
-        self._status_lbl.setText("Installation complete.")
+        self._status_lbl.setText("Installation / update complete.")
         dlg = self._find_dialog()
         if dlg:
             dlg.on_card_finished(self)
@@ -349,12 +349,13 @@ class SetupDialog(QDialog):
     # ── Queue management ──────────────────────────────────────────────────────
 
     def _install_all(self):
-        for card in self._cards:
-            if not card.is_installed and not card.is_busy:
-                self.enqueue_card(card)
+        uninstalled = [c for c in self._cards if not c.is_installed and not c.is_busy]
+        targets = uninstalled if uninstalled else [c for c in self._cards if not c.is_busy]
+        for card in targets:
+            self.enqueue_card(card)
 
     def enqueue_card(self, card: ServiceInstallCard):
-        if card.is_installed or card.is_busy:
+        if card.is_busy:
             return
         if self._active_card is None:
             self._active_card = card
@@ -371,12 +372,10 @@ class SetupDialog(QDialog):
             self._active_card = None
 
         # Start next queued install, if any
-        while self._queue:
+        if self._queue:
             next_card = self._queue.pop(0)
-            if not next_card.is_installed:
-                self._active_card = next_card
-                next_card.start_install()
-                break
+            self._active_card = next_card
+            next_card.start_install()
 
         self._refresh_buttons()
 
@@ -385,10 +384,10 @@ class SetupDialog(QDialog):
         remaining = [c for c in self._cards if not c.is_installed and not c.is_busy]
 
         if not remaining and not busy:
-            self._install_all_btn.setText("✓  All Installed")
-            self._install_all_btn.setEnabled(False)
+            self._install_all_btn.setText("↻  Update All")
+            self._install_all_btn.setEnabled(True)
         elif busy and not remaining:
-            self._install_all_btn.setText("Installing…")
+            self._install_all_btn.setText("Updating…")
             self._install_all_btn.setEnabled(False)
         else:
             self._install_all_btn.setText("⬇  Install All")
