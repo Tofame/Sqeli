@@ -136,8 +136,8 @@ def find_mariadb_url() -> tuple[str, str]:
     target_release = None
     for prefer_lts in (True, False):
         for rel in releases:
-            status = rel.get("release_status", "")
-            support = rel.get("release_support_type", "")
+            status = rel.get("release_status") or ""
+            support = rel.get("release_support_type") or ""
             is_stable = "Stable" in status
             is_lts = "Long Term" in support
             if is_stable and (not prefer_lts or is_lts):
@@ -158,7 +158,7 @@ def find_mariadb_url() -> tuple[str, str]:
     for patch_version, release in data2.get("releases", {}).items():
         for f in release.get("files", []):
             # API uses 'file_name', not 'package_name'
-            fname = f.get("file_name", "")
+            fname = f.get("file_name") or ""
             if (
                 "winx64" in fname.lower()
                 and fname.endswith(".zip")

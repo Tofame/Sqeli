@@ -28,6 +28,7 @@ class ServiceInstallCard(QWidget):
         self._worker: InstallWorker | None = None
         self._queued = False
         self._installing = False
+        self._up_to_date = False
         self.installed_payload: str | None = None   # binary path (or "bin|data")
 
         self.setObjectName("ServiceCard")
@@ -41,6 +42,10 @@ class ServiceInstallCard(QWidget):
     @property
     def is_busy(self) -> bool:
         return self._queued or self._installing
+
+    @property
+    def is_up_to_date(self) -> bool:
+        return self._up_to_date
 
     def _check_installed(self):
         """Checks if binary already exists on disk and marks card ready."""
@@ -205,15 +210,16 @@ class ServiceInstallCard(QWidget):
     def _on_done(self, payload: str):
         self._installing = False
         self._queued = False
+        self._up_to_date = True
         self.installed_payload = payload
         self._bar.setValue(100)
-        self._btn.setText(f"↻  Update {self._display_name}")
+        self._btn.setText("✓  Already up to date")
         self._btn.setObjectName("BtnStart")
-        self._btn.setEnabled(True)
-        self._state_lbl.setText("✓ Ready")
+        self._btn.setEnabled(False)
+        self._state_lbl.setText("✓ Up to date")
         self._state_lbl.setStyleSheet("font-size: 11px; color: #22c55e;")
         self._status_lbl.setStyleSheet("font-size: 11px; color: #6b7280;")
-        self._status_lbl.setText("Installation / update complete.")
+        self._status_lbl.setText("Already up to date.")
         dlg = self._find_dialog()
         if dlg:
             dlg.on_card_finished(self)
@@ -350,7 +356,7 @@ class SetupDialog(QDialog):
 
     def _install_all(self):
         uninstalled = [c for c in self._cards if not c.is_installed and not c.is_busy]
-        targets = uninstalled if uninstalled else [c for c in self._cards if not c.is_busy]
+        targets = uninstalled if uninstalled else [c for c in self._cards if not c.is_up_to_date and not c.is_busy]
         for card in targets:
             self.enqueue_card(card)
 
@@ -384,8 +390,12 @@ class SetupDialog(QDialog):
         remaining = [c for c in self._cards if not c.is_installed and not c.is_busy]
 
         if not remaining and not busy:
-            self._install_all_btn.setText("↻  Update All")
-            self._install_all_btn.setEnabled(True)
+            if all(c.is_up_to_date for c in self._cards):
+                self._install_all_btn.setText("✓  All Up to Date")
+                self._install_all_btn.setEnabled(False)
+            else:
+                self._install_all_btn.setText("↻  Update All")
+                self._install_all_btn.setEnabled(True)
         elif busy and not remaining:
             self._install_all_btn.setText("Updating…")
             self._install_all_btn.setEnabled(False)
