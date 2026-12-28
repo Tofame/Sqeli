@@ -1,3 +1,5 @@
-PyQt6>=6.11.0
+# Pin Qt 6.8.1: Qt 6.12+ fails with WinError 127 on Windows 10
+PyQt6==6.8.1
+PyQt6-Qt6==6.8.1
 Pillow>=13.0.0
 pyinstaller>=6.22.3
