@@ -10,7 +10,15 @@ from pathlib import Path
 
 def get_app_root() -> Path:
 	if getattr(sys, "frozen", False):
-		return Path(sys.executable).parent.resolve()
+		exe_dir = Path(sys.executable).parent.resolve()
+		# When launched from <repo>/build/Sqeli/Sqeli.exe during dev, use <repo>
+		if not (exe_dir / "config.json").exists() and not (exe_dir / "bin").exists():
+			repo_dir = exe_dir.parent.parent
+			if exe_dir.parent.name.lower() == "build" and (
+				(repo_dir / "config.json").exists() or (repo_dir / "bin").exists()
+			):
+				return repo_dir
+		return exe_dir
 	return Path(__file__).resolve().parent.parent
 
 

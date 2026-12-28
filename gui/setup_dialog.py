@@ -14,7 +14,7 @@ from PyQt6.QtGui import QFont
 
 from pathlib import Path
 
-from core.downloader import InstallWorker, BIN_ROOT
+from core.downloader import InstallWorker, VersionCheckWorker, BIN_ROOT
 
 
 # ── Single service install card ───────────────────────────────────────────────
@@ -26,6 +26,7 @@ class ServiceInstallCard(QWidget):
         self._display_name = display_name
         self._cfg = cfg or {}
         self._worker: InstallWorker | None = None
+        self._ver_worker: VersionCheckWorker | None = None
         self._queued = False
         self._installing = False
         self._up_to_date = False
@@ -78,10 +79,42 @@ class ServiceInstallCard(QWidget):
 
     def _mark_installed(self, payload: str):
         self.installed_payload = payload
-        self._btn.setText(f"↻  Update {self._display_name}")
-        self._btn.setEnabled(True)
-        self._state_lbl.setText("✓ Ready")
+        self._btn.setText("Checking updates…")
+        self._btn.setEnabled(False)
+        self._state_lbl.setText("✓ Installed")
         self._state_lbl.setStyleSheet("font-size: 11px; color: #22c55e;")
+        self._start_version_check(payload)
+
+    def _start_version_check(self, payload: str):
+        self._ver_worker = VersionCheckWorker(self._service, payload, parent=self)
+        self._ver_worker.checked.connect(self._on_version_checked)
+        self._ver_worker.start()
+
+    @pyqtSlot(str, str, bool)
+    def _on_version_checked(self, installed: str, latest: str, up_to_date: bool):
+        if self._installing or self._queued:
+            return
+        if up_to_date:
+            self._up_to_date = True
+            ver_suffix = f" ({installed})" if installed else ""
+            self._btn.setText(f"✓  Already up to date{ver_suffix}")
+            self._btn.setEnabled(False)
+            self._state_lbl.setText("✓ Up to date")
+            self._state_lbl.setStyleSheet("font-size: 11px; color: #22c55e;")
+        else:
+            self._up_to_date = False
+            if installed and latest:
+                self._btn.setText(f"↻  Update ({installed} → {latest})")
+                self._state_lbl.setText("Update available")
+                self._state_lbl.setStyleSheet("font-size: 11px; color: #f59e0b;")
+            else:
+                self._btn.setText(f"↻  Update {self._display_name}")
+                self._state_lbl.setText("✓ Ready")
+                self._state_lbl.setStyleSheet("font-size: 11px; color: #22c55e;")
+            self._btn.setEnabled(True)
+        dlg = self._find_dialog()
+        if dlg:
+            dlg._refresh_buttons()
 
     def _build(self, name: str, subtitle: str):
         outer = QVBoxLayout(self)

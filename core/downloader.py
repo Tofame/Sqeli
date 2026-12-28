@@ -1022,3 +1022,118 @@ class InstallWorker(QThread):
 		with zipfile.ZipFile(zip_path, "r") as zf:
 			zf.extractall(dest)
 		self.progress.emit(done_pct)
+
+
+# ── Version checking ──────────────────────────────────────────────────────────
+
+def _ver_tuple(v: str) -> tuple[int, ...]:
+	parts = re.findall(r"\d+", v or "")
+	return tuple(int(p) for p in parts[:3]) if parts else (0,)
+
+
+def _run_version_cmd(exe: Path, arg: str = "-v") -> str:
+	try:
+		import subprocess
+		res = subprocess.run(
+			[str(exe), arg],
+			capture_output=True,
+			text=True,
+			timeout=5,
+			creationflags=subprocess.CREATE_NO_WINDOW,
+		)
+		return (res.stdout or "") + "\n" + (res.stderr or "")
+	except Exception:
+		return ""
+
+
+def get_installed_version(service: str, payload: str | None) -> str | None:
+	"""Return installed version string for a service, or None if unknown."""
+	if not payload:
+		return None
+	if service == "apache":
+		out = _run_version_cmd(Path(payload), "-v")
+		m = re.search(r"Apache/(\d+\.\d+\.\d+)", out)
+		return m.group(1) if m else None
+	if service == "mysql":
+		bin_path = Path(payload.split("|", 1)[0])
+		m = re.search(r"mariadb-(\d+\.\d+\.\d+)", str(bin_path), re.I)
+		if m:
+			return m.group(1)
+		out = _run_version_cmd(bin_path, "--version")
+		m = re.search(r"(\d+\.\d+\.\d+)", out)
+		return m.group(1) if m else None
+	if service == "phpmyadmin":
+		php_ver = None
+		php_exe = BIN_ROOT / "php" / "php.exe"
+		if php_exe.exists():
+			m = re.search(r"PHP\s+(\d+\.\d+\.\d+)", _run_version_cmd(php_exe, "-v"))
+			if m:
+				php_ver = m.group(1)
+		pma_ver = None
+		pkg = BIN_ROOT / "phpmyadmin" / "package.json"
+		if pkg.exists():
+			try:
+				pma_ver = str(json.loads(pkg.read_text(encoding="utf-8")).get("version") or "").strip() or None
+			except Exception:
+				pass
+		if php_ver and pma_ver:
+			return f"PHP {php_ver} / PMA {pma_ver}"
+		return php_ver or pma_ver
+	return None
+
+
+def get_latest_version(service: str) -> str | None:
+	"""Fetch latest remote version string for a service."""
+	if service == "apache":
+		url = find_apache_url()
+		m = re.search(r"httpd-(\d+\.\d+\.\d+)", url, re.I)
+		return m.group(1) if m else None
+	if service == "mysql":
+		_, ver = find_mariadb_url()
+		return ver
+	if service == "phpmyadmin":
+		php_url = find_php_url()
+		pma_url = find_phpmyadmin_url()
+		m_php = re.search(r"php-(\d+\.\d+\.\d+)", php_url, re.I)
+		m_pma = re.search(r"phpMyAdmin-(\d+\.\d+\.\d+)", pma_url, re.I)
+		php_v = m_php.group(1) if m_php else None
+		pma_v = m_pma.group(1) if m_pma else None
+		if php_v and pma_v:
+			return f"PHP {php_v} / PMA {pma_v}"
+		return php_v or pma_v
+	return None
+
+
+def is_version_up_to_date(service: str, installed: str | None, latest: str | None) -> bool:
+	if not installed or not latest:
+		return False
+	if service == "phpmyadmin":
+		ip = re.search(r"PHP\s+(\d+\.\d+\.\d+)", installed)
+		lp = re.search(r"PHP\s+(\d+\.\d+\.\d+)", latest)
+		im = re.search(r"PMA\s+(\d+\.\d+\.\d+)", installed)
+		lm = re.search(r"PMA\s+(\d+\.\d+\.\d+)", latest)
+		if ip and lp and _ver_tuple(ip.group(1)) < _ver_tuple(lp.group(1)):
+			return False
+		if im and lm and _ver_tuple(im.group(1)) < _ver_tuple(lm.group(1)):
+			return False
+		return bool((ip and lp) or (im and lm))
+	return _ver_tuple(installed) >= _ver_tuple(latest)
+
+
+class VersionCheckWorker(QThread):
+	"""Background thread checking installed vs latest remote version for one service."""
+	checked = pyqtSignal(str, str, bool)  # installed_ver, latest_ver, up_to_date
+
+	def __init__(self, service: str, payload: str, parent=None):
+		super().__init__(parent)
+		self._service = service
+		self._payload = payload
+
+	def run(self):
+		try:
+			installed = get_installed_version(self._service, self._payload) or ""
+			latest = get_latest_version(self._service) or ""
+			up_to_date = is_version_up_to_date(self._service, installed, latest)
+			self.checked.emit(installed, latest, up_to_date)
+		except Exception:
+			self.checked.emit("", "", False)
